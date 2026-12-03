@@ -1,7 +1,7 @@
 # ci-cd
 
 One CI/CD pipeline for all projects: GitHub Actions checks every push, and
-pushes to `main` deploy the exact commit that passed to the VPS, with a health
+pushes to `main` (or "Run workflow" on main, as a redeploy button) deploy the exact commit that passed to the VPS, with a health
 check and automatic rollback.
 
 ```

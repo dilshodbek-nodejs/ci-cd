@@ -42,7 +42,7 @@ jobs:
       node-dirs: ${{ steps.scan.outputs.node }}
       go-dirs: ${{ steps.scan.outputs.go }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: scan
         name: Find Node and Go projects
         run: |
@@ -67,8 +67,8 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node-version }}
       - name: Install
@@ -94,8 +94,8 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: ${{ inputs.go-version }}
           cache-dependency-path: ${{ matrix.dir }}/go.sum
@@ -109,7 +109,7 @@ jobs:
     if: >-
       always() &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
-      github.event_name == 'push' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == format('refs/heads/{0}', inputs.deploy-branch)
     runs-on: ubuntu-latest
     environment: production
