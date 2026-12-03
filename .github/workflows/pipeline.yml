@@ -1,0 +1,134 @@
+# One pipeline for every project. A project calls it with a few lines (see
+# README.md); this file detects what the repo contains and checks it, then
+# asks the server to deploy the exact commit that passed.
+name: pipeline
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Name of the project in /etc/deploy/projects on the server.
+        type: string
+        required: true
+      deploy-branch:
+        description: Pushes to this branch deploy after CI passes.
+        type: string
+        default: main
+      node-version:
+        type: string
+        default: "24"
+      go-version:
+        type: string
+        default: "1.27"
+    secrets:
+      DEPLOY_HOST:
+        required: false
+      DEPLOY_SSH_KEY:
+        required: false
+      DEPLOY_KNOWN_HOSTS:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      node-dirs: ${{ steps.scan.outputs.node }}
+      go-dirs: ${{ steps.scan.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: scan
+        name: Find Node and Go projects
+        run: |
+          # Directories (up to two levels deep) holding a package.json / go.mod.
+          list() {
+            find . -maxdepth 3 -name "$1" -not -path "*/node_modules/*" -not -path "./.git/*" \
+              -printf '%h\n' | sort -u | jq -R . | jq -sc .
+          }
+          echo "node=$(list package.json)" >> "$GITHUB_OUTPUT"
+          echo "go=$(list go.mod)" >> "$GITHUB_OUTPUT"
+          echo "Node: $(list package.json)  Go: $(list go.mod)"
+
+  node:
+    needs: detect
+    if: needs.detect.outputs.node-dirs != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.detect.outputs.node-dirs) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: Install
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+      - name: Lint, test, build (whichever exist)
+        run: |
+          # Skips missing scripts and npm's placeholder test ("no test specified").
+          has() { node -e "const s=require('./package.json').scripts||{};const v=s['$1'];process.exit(v&&!/no test specified/.test(v)?0:1)"; }
+          for script in lint test build; do
+            if has "$script"; then echo "::group::npm run $script"; npm run "$script"; echo "::endgroup::"; else echo "no $script script, skipped"; fi
+          done
+
+  go:
+    needs: detect
+    if: needs.detect.outputs.go-dirs != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.detect.outputs.go-dirs) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: ${{ matrix.dir }}/go.sum
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; echo "run gofmt -w ."; exit 1; }
+      - run: go vet ./...
+      - run: go test ./...
+
+  deploy:
+    needs: [node, go]
+    # Runs when the checks that apply passed (a repo without Go skips "go").
+    if: >-
+      always() &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+      github.event_name == 'push' &&
+      github.ref == format('refs/heads/{0}', inputs.deploy-branch)
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-${{ inputs.project }}
+      cancel-in-progress: false
+    steps:
+      - name: Deploy ${{ github.sha }}
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$HOST" ] || [ -z "$KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
+            echo "::error::Set DEPLOY_HOST, DEPLOY_SSH_KEY and DEPLOY_KNOWN_HOSTS secrets (see ci-cd README)."; exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The key on the server can run only the deploy gate, nothing else.
+          ssh -i ~/.ssh/deploy -o BatchMode=yes -o ServerAliveInterval=30 "root@$HOST" \
+            deploy "${{ inputs.project }}" "${{ github.sha }}"

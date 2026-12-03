@@ -1,0 +1,33 @@
+#!/bin/bash
+# The only thing the CI key may run (authorized_keys: command="…deploy-gate").
+# Accepts exactly: deploy <project> <40-hex commit>, for a configured project.
+set -euo pipefail
+
+PROJECTS=/etc/deploy/projects
+read -r -a args <<< "${SSH_ORIGINAL_COMMAND:-}"
+
+if [ "${#args[@]}" -ne 3 ] || [ "${args[0]}" != deploy ]; then
+  echo "usage: deploy <project> <commit>" >&2
+  exit 2
+fi
+project=${args[1]}
+commit=${args[2]}
+
+if [[ ! "$project" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+  echo "bad project name" >&2
+  exit 2
+fi
+if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "commit must be a full 40-character sha" >&2
+  exit 2
+fi
+if [ ! -f "$PROJECTS/$project.conf" ]; then
+  echo "unknown project: $project" >&2
+  exit 2
+fi
+
+mkdir -p /var/log/deploy
+# One deploy per project at a time. Output goes to CI and to the log, and
+# pipefail makes CI see deploy-project's exit status, not tee's.
+flock "/run/deploy-$project.lock" /usr/local/bin/deploy-project "$project" "$commit" 2>&1 \
+  | tee -a "/var/log/deploy/$project.log"

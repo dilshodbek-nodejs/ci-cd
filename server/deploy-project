@@ -1,0 +1,75 @@
+#!/bin/bash
+# deploy-project <project> <commit>
+# Moves the project's checkout to <commit>, rebuilds and restarts it, checks
+# its health URL, and rolls back to the previous commit if anything fails.
+# Settings: /etc/deploy/projects/<project>.conf (see projects/example.conf).
+set -euo pipefail
+
+project=$1
+commit=$2
+# shellcheck source=/dev/null
+source "/etc/deploy/projects/$project.conf"
+: "${DIR:?}" "${TYPE:?}" "${BRANCH:=main}" "${HEALTH_URL:=}"
+
+export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
+say() { printf '[%s] %s: %s\n' "$(date -u +%FT%TZ)" "$project" "$*"; }
+
+cd "$DIR"
+previous=$(git rev-parse HEAD)
+
+git fetch --quiet origin "$BRANCH"
+# Only commits that are on the deploy branch: CI can't ship arbitrary code
+# from a fork or a feature branch through this gate.
+if ! git merge-base --is-ancestor "$commit" "origin/$BRANCH"; then
+  say "refusing $commit: not on origin/$BRANCH"
+  exit 3
+fi
+
+build_and_start() {
+  case "$TYPE" in
+    compose)
+      # COMPOSE_FILE is relative to DIR; compose runs from its folder so the
+      # project name (and container names) stay the same between deploys.
+      (cd "$(dirname "$COMPOSE_FILE")" && podman compose -f "$(basename "$COMPOSE_FILE")" up -d --build --remove-orphans)
+      ;;
+    pm2)
+      # APP_DIR: where package.json is (default DIR). PM2_NAME: the app to reload.
+      (
+        set -e
+        cd "${APP_DIR:-$DIR}"
+        if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+        if npm run | grep -qE '^  build$'; then npm run build; fi
+        pm2 reload "$PM2_NAME" --update-env
+        pm2 save >/dev/null
+      )
+      ;;
+    *)
+      say "unknown TYPE=$TYPE"; return 1 ;;
+  esac
+}
+
+healthy() {
+  [ -z "$HEALTH_URL" ] && return 0
+  for _ in $(seq 1 30); do
+    curl -fsS -m 5 -o /dev/null "$HEALTH_URL" && return 0
+    sleep 2
+  done
+  return 1
+}
+
+say "deploying $commit (was $previous)"
+git reset --hard --quiet "$commit"
+if build_and_start && healthy; then
+  say "ok: $commit is live"
+  podman image prune -f >/dev/null 2>&1 || true
+  exit 0
+fi
+
+say "FAILED: rolling back to $previous"
+git reset --hard --quiet "$previous"
+if build_and_start && healthy; then
+  say "rolled back to $previous"
+else
+  say "ROLLBACK FAILED: check the server"
+fi
+exit 1
