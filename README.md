@@ -35,7 +35,17 @@ Repo secrets: `DEPLOY_HOST`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`. Without the
 the pipeline still runs CI, and the deploy step says what's missing.
 
 Inputs: `deploy-branch` (default `main`), `node-version` (default `24`),
-`go-version` (default `1.27`).
+`go-version` (default `1.27`), `send-env` (default `false`).
+
+### Settings from GitHub (`send-env: true`)
+
+Put the project's settings in GitHub, not in a file on the server: Settings →
+Environments → **production** → *Variables* for plain values (`SITE_URL`,
+`PORT`), *Secrets* for keys and passwords. On every deploy they are sent over
+the SSH connection (stdin, never logged) and the server writes them as
+`KEY=value` lines to the project's `ENV_FILE` (mode 0600), before building.
+`DEPLOY_*` stay in CI. A failed deploy restores the previous file. Edit a
+value in GitHub, then "Run workflow" on main to apply it.
 
 ## Server
 

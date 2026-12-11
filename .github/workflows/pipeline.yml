@@ -20,6 +20,13 @@ on:
       go-version:
         type: string
         default: "1.27"
+      send-env:
+        description: >-
+          Send the deploy environment's Variables and Secrets (GitHub → Settings →
+          Environments → production) to the server, which writes them to the
+          project's ENV_FILE. DEPLOY_* are never sent.
+        type: boolean
+        default: false
     secrets:
       DEPLOY_HOST:
         required: false
@@ -122,6 +129,8 @@ jobs:
           HOST: ${{ secrets.DEPLOY_HOST }}
           KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          VARS: ${{ toJSON(vars) }}
+          SECRETS: ${{ toJSON(secrets) }}
         run: |
           if [ -z "$HOST" ] || [ -z "$KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
             echo "::error::Set DEPLOY_HOST, DEPLOY_SSH_KEY and DEPLOY_KNOWN_HOSTS secrets (see ci-cd README)."; exit 1
@@ -129,6 +138,18 @@ jobs:
           install -m 700 -d ~/.ssh
           printf '%s\n' "$KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The project's settings as KEY=value lines, from GitHub Variables and
+          # Secrets (secrets win). Sent on stdin, so they never show in a log.
+          : > ~/env
+          if [ "${{ inputs.send-env }}" = true ]; then
+            jq -nr --argjson vars "$VARS" --argjson secrets "$SECRETS" '
+              ($vars + $secrets) | to_entries[]
+              | select(.key | test("^[A-Z][A-Z0-9_]*$"))
+              | select(.key | startswith("DEPLOY_") | not)
+              | if (.value | test("\n")) then error("\(.key) has a line break") else "\(.key)=\(.value)" end
+            ' > ~/env
+            echo "Sending $(wc -l < ~/env) settings: $(cut -d= -f1 ~/env | sort | tr '\n' ' ')"
+          fi
           # The key on the server can run only the deploy gate, nothing else.
           ssh -i ~/.ssh/deploy -o BatchMode=yes -o ServerAliveInterval=30 "root@$HOST" \
-            deploy "${{ inputs.project }}" "${{ github.sha }}"
+            deploy "${{ inputs.project }}" "${{ github.sha }}" < ~/env

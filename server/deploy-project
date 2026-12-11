@@ -9,7 +9,7 @@ project=$1
 commit=$2
 # shellcheck source=/dev/null
 source "/etc/deploy/projects/$project.conf"
-: "${DIR:?}" "${TYPE:?}" "${BRANCH:=main}" "${HEALTH_URL:=}"
+: "${DIR:?}" "${TYPE:?}" "${BRANCH:=main}" "${HEALTH_URL:=}" "${ENV_FILE:=}"
 
 export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
 say() { printf '[%s] %s: %s\n' "$(date -u +%FT%TZ)" "$project" "$*"; }
@@ -57,8 +57,23 @@ healthy() {
   return 1
 }
 
+# Settings from GitHub (pipeline input send-env), on stdin as KEY=value
+# lines. Only for projects with ENV_FILE; nothing sent keeps the file as is.
+env_new=""
+if [ -n "$ENV_FILE" ] && [ ! -t 0 ]; then
+  env_new=$(cat)
+fi
+install_env() {
+  [ -n "$env_new" ] || return 0
+  [ -f "$ENV_FILE" ] && cp -p "$ENV_FILE" "$ENV_FILE.prev"
+  (umask 077 && printf '%s\n' "$env_new" > "$ENV_FILE.new")
+  mv "$ENV_FILE.new" "$ENV_FILE"
+  say "wrote $(printf '%s\n' "$env_new" | wc -l) settings to $ENV_FILE"
+}
+
 say "deploying $commit (was $previous)"
 git reset --hard --quiet "$commit"
+install_env
 if build_and_start && healthy; then
   say "ok: $commit is live"
   podman image prune -f >/dev/null 2>&1 || true
@@ -67,6 +82,10 @@ fi
 
 say "FAILED: rolling back to $previous"
 git reset --hard --quiet "$previous"
+if [ -n "$env_new" ] && [ -f "$ENV_FILE.prev" ]; then
+  mv "$ENV_FILE.prev" "$ENV_FILE"
+  say "restored the previous $ENV_FILE"
+fi
 if build_and_start && healthy; then
   say "rolled back to $previous"
 else
